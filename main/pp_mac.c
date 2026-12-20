@@ -50,7 +50,7 @@
 #define MT_RELEASE        15
 
 enum pp_state { ST_SEARCH, ST_TRACK, ST_SETUP, ST_BEARER };
-enum pp_op { OP_NONE, OP_REG, OP_LOCATE, OP_PAGE };
+enum pp_op { OP_NONE, OP_REG, OP_LOCATE, OP_PAGE, OP_TERM };
 enum pp_setup { SU_LBT, SU_WAIT, SU_SENT };
 
 static struct {
@@ -93,8 +93,12 @@ static struct {
 	bool answer;         /* answer pages (incoming calls): page response, log the caller, reject */
 	uint32_t page_quiet; /* no page response before this frame */
 	int loc_mode;        /* identity for 'locate' (see page_mode), to test them without a call */
-	uint32_t locate_f;
-	uint32_t reg_f;      /* reg_auto: next registration attempt not before this frame */   /* the next automatic location registration in this frame, 0: none */
+	uint32_t locate_f;   /* the next automatic location registration in this frame, 0: none */
+	uint32_t reg_f;      /* reg_auto: next registration attempt not before this frame */
+	bool reg_failed;     /* the last registration attempt failed (for the display) */
+	bool unpair;         /* display: unpair; the termination at the base goes out once no other bearer is up */
+	bool term_failed;    /* no bearer for the termination: forget the registration here only */
+	int ui_link, ui_pair; /* last state sent to the display, -1: none yet */
 } G;
 
 /* Log levels: v0 (default) what the handset's user wants to see: the lock, RING, the caller, the results of 'reg'
@@ -120,7 +124,7 @@ static int page_mode(void)
 {
 	if (!tpui20(&G.cfg->reg)) return 2;
 	if (G.op == OP_LOCATE) return G.loc_mode;
-	return G.op == OP_PAGE ? 1 : 2;
+	return G.op == OP_PAGE || G.op == OP_TERM ? 1 : 2;
 }
 
 static bool page_assigned(void)
@@ -143,7 +147,8 @@ static struct {
 	int miss, rel;
 	uint32_t t0, idle;
 	uint32_t ring_f0;    /* frame of the CC-SETUP: the call rings from here */
-	uint32_t time_f;     /* frame a <<TIME-DATE>> came in, 0: none */
+	uint32_t fac_f;      /* frame the last {FACILITY} (time, events) came in, 0: none */
+	unsigned fac_n;      /* {FACILITY} messages seen on this bearer */
 	int signal;          /* the last <<SIGNAL>> passed to the display */
 } B;
 
@@ -461,7 +466,6 @@ static void lock(const struct pp_cfg *c, int carrier, const struct hit *h)
 	esp_sdr_fastlock_set_settle(150);
 	(void)tune(c, carrier);
 	G.st = ST_TRACK;
-	ui_status(c->reg.valid ? "Verbunden mit der Basis" : "Basis in Anmeldemodus bringen (PIN 0000)");
 	LOGV(LV_RELOCK, "lock: base RFPI %010llx on carrier %d (%lu kHz), %.0f dB, cfo %+.1f kHz", (unsigned long long)G.rfpi, carrier,
 	     (unsigned long)dect_carrier_khz(c->band, carrier), (double)h->pwr, (double)h->cfo / 1e3);
 }
@@ -476,7 +480,6 @@ static bool search(struct pp_cfg *c)
 		struct hit best = {0}, h;
 		int bc = -1;
 		LOGV(G.nlock || pass, "search: pass %u, %s", pass, want ? "looking for the base" : "looking for the strongest base");
-		if (pass == 1) ui_status("Suche die Basis ...");
 		for (int i = 0; i < ncar; i++) {
 			const int car = ((G.carrier >= 0 ? G.carrier : 0) + i) % ncar;
 			if (!console(c)) return false;
@@ -497,6 +500,37 @@ static bool search(struct pp_cfg *c)
 			LOGV(pass % 30 ? 1 : 0, "search: pass %u: base not found (is it in range? try 'gain')", pass);
 		}
 	}
+}
+
+/* ---------------------------------------------------------------- missed calls */
+/* The last incoming call, until the base says whether it was missed: a CAT-iq base sends {FACILITY}
+ * <<EVENTS-NOTIFICATION>> "missed call" after a call nobody answered (none if another handset took it). */
+static struct {
+	char number[24], name[64];
+	bool withheld;
+	time_t t;       /* when it began ringing */
+	bool pending;   /* it has ended, no notification yet */
+	uint32_t end_f;
+} L;
+
+/* sub: 1 a new one just arrived, 2 only the count of unread ones changed (read elsewhere, or at locate) */
+static void missed_call(int count, int sub)
+{
+	static int last = -1;
+	const bool more = sub == 1 || (last >= 0 && count > last);
+	last = count;
+	if (count <= 0 || !more) {
+		plog("MISSED: the base counts %d unread missed call(s)", count);
+		return;
+	}
+	if (!L.pending || G.f - L.end_f > 12000) {
+		plog("MISSED: the base counts %d missed call(s), none of them seen here", count);
+		return;
+	}
+	L.pending = false;
+	plog("MISSED: %s%s%s%s (the base counts %d)", L.number[0] ? L.number : L.withheld ? "withheld" : "unknown",
+	     L.name[0] ? " \"" : "", L.name, L.name[0] ? "\"" : "", count);
+	ui_missed(L.number, L.withheld, L.name, L.t);
 }
 
 /* ---------------------------------------------------------------- paging */
@@ -543,6 +577,11 @@ static void on_pt(uint64_t t)
 		G.ring_caller = false;
 		G.ring_tries = 0;
 		plog("RING: incoming call");
+		/* (a page may also bring only a notification: then this call record stays unused) */
+		if (!L.pending || G.f - L.end_f > 12000) {
+			memset(&L, 0, sizeof L);
+			L.t = time(NULL);
+		}
 	}
 	/* a short page for us: answer it (bearer, LCE-PAGE-RESPONSE), unless busy or just done */
 	if (li == 1 && G.answer && !G.ring_caller && G.cfg->reg.valid && G.st == ST_TRACK && G.op == OP_NONE &&
@@ -569,9 +608,13 @@ static void ring_check(void)
 	}
 	if (since <= 300) return;
 	G.ringing = false;
-	if (!G.ring_caller)
+	if (!G.ring_caller) {
 		plog("RING: ended, caller not received (%s)", !G.answer ? "answer is off" : !G.ring_tries ? "no page response sent"
 		                                                                          : "the page responses failed");
+		/* a call all the same: missed if the base says so */
+		L.pending = true;
+		L.end_f = G.f;
+	}
 }
 
 /* ---------------------------------------------------------------- track */
@@ -629,8 +672,41 @@ static void status(const struct pp_cfg *c)
 
 static void setup_begin(const struct pp_cfg *c);
 
+/* Unpaired (display), or the base ended our access rights: forget the registration, register again when the base
+ * opens its window. at_base: the base has removed us too. */
+static void forget(struct pp_cfg *c, bool at_base)
+{
+	memset(&c->reg, 0, sizeof c->reg);
+	if (c->save) c->save(&c->reg);
+	c->reg_auto = true;
+	G.reg_f = G.f + 300;
+	G.locate_f = 0;
+	G.unpair = G.term_failed = false;
+	plog("pp: registration forgotten (%s)", at_base ? "the base has removed this handset too"
+	                                               : "remove the handset at the base too");
+	ui_note(at_base ? "Unpaired. The base has removed this handset." : "Unpaired here. Remove it at the base too.");
+}
+
+/* the display's view of link and registration, sent on change */
+static void ui_sync(const struct pp_cfg *c)
+{
+	const int link = G.st != ST_SEARCH;
+	if (link != G.ui_link) ui_link(link), G.ui_link = link;
+	const enum ui_pair p = c->reg.valid                         ? UI_PAIRED
+	                       : G.st == ST_SEARCH                  ? UI_PAIR_SEARCH
+	                       : G.op == OP_REG && G.st != ST_TRACK ? UI_PAIR_RUNNING
+	                       : G.reg_failed                       ? UI_PAIR_FAILED
+	                                                            : UI_PAIR_WAIT_OPEN;
+	if ((int)p != G.ui_pair) ui_pairing(p), G.ui_pair = (int)p;
+}
+
 static void track_frame(struct pp_cfg *c)
 {
+	/* unpair: the termination at the base first (after any other procedure), else here only */
+	if (G.unpair && G.op == OP_NONE) {
+		if (G.term_failed || !c->reg.valid) forget(c, false);
+		else G.op = OP_TERM;
+	}
 	beacon();
 	ring_check();
 	if (G.miss > 150) {
@@ -658,10 +734,7 @@ static void track_frame(struct pp_cfg *c)
 		S.cfo_n = 0;
 	}
 	/* automatic registration: queued again 10 s after a failed attempt (it starts only while the base's window is open) */
-	if (c->reg_auto && !c->reg.valid && G.op == OP_NONE && (int32_t)(G.f - G.reg_f) >= 0) {
-		G.op = OP_REG;
-		ui_status("Basis in Anmeldemodus bringen (PIN 0000)");
-	}
+	if (c->reg_auto && !c->reg.valid && G.op == OP_NONE && (int32_t)(G.f - G.reg_f) >= 0) G.op = OP_REG;
 	/* the daily location registration (it brings the base's time), not while a call rings */
 	if (G.locate_f && (int32_t)(G.f - G.locate_f) >= 0 && G.op == OP_NONE && !G.ringing && c->reg.valid) {
 		G.op = OP_LOCATE;
@@ -692,7 +765,9 @@ static void setup_begin(const struct pp_cfg *c)
 	if (B.k == G.s) next_slot();
 	G.st = ST_SETUP;
 	B.su = SU_LBT;
-	static const char *const opn[] = {"", "access rights (registration)", "location registration", "page response (call)"};
+	if (G.op == OP_REG) G.reg_failed = false;
+	static const char *const opn[] = {"", "access rights (registration)", "location registration", "page response (call)",
+					  "access rights termination (unpair)"};
 	LOGV(LV_OP, "f%lu setup: %s, slot pair %d/%d on carrier %d, PMID %05lx, registration %s", (unsigned long)G.f, opn[G.op],
 	     B.k, B.k + 12, G.carrier,
 	     (unsigned long)B.pmid, !G.have_caps ? "state unknown" : G.hlc & DECT_HLC_ACCESS_RIGHTS ? "OPEN" : "CLOSED at the base");
@@ -704,7 +779,8 @@ static void setup_fail(const char *why)
 	LOGV(LV_OP, "RESULT: bearer setup failed");
 	if (G.op == OP_PAGE) G.page_quiet = G.f + 30;
 	if (G.op == OP_LOCATE && G.locate_f) G.locate_f = G.f + 6000; /* the automatic one: again in a minute */
-	if (G.op == OP_REG) G.reg_f = G.f + 1000;
+	if (G.op == OP_REG) G.reg_f = G.f + 1000, G.reg_failed = true;
+	if (G.op == OP_TERM) G.term_failed = true; /* track_frame forgets the registration here anyway */
 	G.st = ST_TRACK;
 	G.op = OP_NONE;
 }
@@ -730,18 +806,16 @@ static void bearer_begin(struct pp_cfg *c)
 	nwk_pt_init(g_nwk, &nc);
 	LOGV(LV_OP, "f%lu bearer: PMID %05lx, LSIG %04x (%s), first I-frame %s", (unsigned long)G.f, (unsigned long)B.pmid,
 	     g_dlc->lsig, page_mode_name(), g_dlc->nlf_data ? "with the message" : "empty");
-	if (G.op == OP_LOCATE || G.op == OP_PAGE) {
+	if (G.op == OP_LOCATE || G.op == OP_PAGE || G.op == OP_TERM) {
 		memcpy(g_nwk->park, c->reg.park, c->reg.park_len);
 		g_nwk->park_len = c->reg.park_len;
 		memcpy(g_nwk->la, c->reg.la, c->reg.la_len);
 		g_nwk->la_len = c->reg.la_len;
 		memcpy(g_nwk->uak, c->reg.uak, 16);
 		g_nwk->have_uak = c->reg.have_uak;
-		if (G.op == OP_PAGE) {
-			nwk_pt_page_response(g_nwk);
-		} else {
-			nwk_pt_locate(g_nwk);
-		}
+		if (G.op == OP_PAGE) nwk_pt_page_response(g_nwk);
+		else if (G.op == OP_TERM) nwk_pt_terminate(g_nwk);
+		else nwk_pt_locate(g_nwk);
 	} else {
 		nwk_pt_access_rights(g_nwk);
 	}
@@ -801,20 +875,25 @@ static void bearer_end(struct pp_cfg *c, const char *why)
 				plog("CALL: rejected here ('hangup') after %u s", s);
 			else
 				plog("CALL: ended without a release from the base after %u s (bearer %s)", s, why);
-		} else if (!B.time_f) {
+			/* missed, if the base says so ({FACILITY} <<EVENTS-NOTIFICATION>> "missed call" soon after) */
+			L.pending = true;
+			L.end_f = G.f;
+		} else if (!B.fac_f) {
 			LOGV(1, "RESULT: call: page answered (%s, link %s), but no CC-SETUP came", page_mode_name(),
 			     g_dlc->n_frames_in ? "up" : "never up");
 		}
-		/* after a call that was released: quiet until the base has stopped paging; after a failure or a lost link
-		 * (the base may page again for the same call): answer again soon */
-		const bool released = g_nwk->ft_release >= 0 || g_nwk->state == PT_DONE || g_nwk->state == PT_RELEASING;
-		G.page_quiet = G.f + (g_nwk->call_setup && released ? 1000 : 30);
+		/* answer the next page soon: after a call the base pages again to send its {FACILITY} (missed call); after a
+		 * failure or a lost link it may page again for the same call */
+		G.page_quiet = G.f + 30;
+	} else if (G.op == OP_TERM) {
+		plog("RESULT: unpair: the base %s", g_nwk->terminated ? "removed this handset" : "did not confirm it");
 	} else {
 		plog("RESULT: %s: registered %s, located %s", G.op == OP_REG ? "registration" : "locate",
 		     g_nwk->registered ? "YES" : "no", g_nwk->located ? "YES" : "no");
 		if (G.op == OP_REG) {
-			ui_status(g_nwk->registered ? "Angemeldet an der Basis" : "Anmeldung fehlgeschlagen, neuer Versuch ...");
 			G.reg_f = G.f + 1000;
+			G.reg_failed = !g_nwk->registered;
+			if (g_nwk->registered) ui_note("");
 		}
 		/* a location registration a day: the base sends its time after LOCATE-ACCEPT; after a failure retry in 10 min */
 		G.locate_f = G.f + (G.op == OP_REG && g_nwk->registered ? 300u /* now, for the time */
@@ -837,6 +916,7 @@ static void bearer_end(struct pp_cfg *c, const char *why)
 		r->valid = 1;
 		if (c->save) c->save(r);
 	}
+	if (G.op == OP_TERM || g_nwk->terminated) forget(c, g_nwk->terminated);
 	S.b_ok = S.b_miss = 0;
 	G.st = ST_TRACK;
 	G.op = OP_NONE;
@@ -879,6 +959,22 @@ static void bearer_frame(struct pp_cfg *c)
 		     n->caller_name[0] ? "\"" : "", n->caller_name[0] ? n->caller_name : "not sent", n->caller_name[0] ? "\"" : "");
 		if (n->state == PT_RINGING) plog("CALL: ringing until the caller hangs up ('hangup' rejects it)");
 		ui_call(n->caller, n->caller_withheld, n->caller_name);
+		/* this call, for the missed call list */
+		memset(&L, 0, sizeof L);
+		L.t = time(NULL);
+		strlcpy(L.number, n->caller, sizeof L.number);
+		strlcpy(L.name, n->caller_name, sizeof L.name);
+		L.withheld = n->caller_withheld;
+	}
+	/* the caller again in a CC-INFO (a CAT-iq base may send the name only there) */
+	if (G.op == OP_PAGE && g_nwk->call_setup && g_nwk->caller_new) {
+		const struct nwk_pt *n = g_nwk;
+		g_nwk->caller_new = false;
+		plog("CALLER: number %s, name %s%s%s (update)", n->caller[0] ? n->caller : n->caller_withheld ? "withheld" : "not sent",
+		     n->caller_name[0] ? "\"" : "", n->caller_name[0] ? n->caller_name : "not sent", n->caller_name[0] ? "\"" : "");
+		ui_call(n->caller, n->caller_withheld, n->caller_name);
+		strlcpy(L.number, n->caller, sizeof L.number);
+		strlcpy(L.name, n->caller_name, sizeof L.name);
 	}
 	/* what the base wants the handset's display to show (CC-INFO <<MULTI-DISPLAY>>) */
 	if (g_nwk->display_new) {
@@ -890,9 +986,17 @@ static void bearer_frame(struct pp_cfg *c)
 		const struct nwk_pt *n = g_nwk;
 		g_nwk->time_new = false;
 		set_clock(n->time.year, n->time.mon, n->time.day, n->time.hour, n->time.min, n->time.sec, "from the base");
-		B.time_f = G.f;
-		/* paged only for the time: no call follows, no page response retries */
-		if (G.op == OP_PAGE && n->state == PT_WAIT_SETUP) G.ring_caller = true;
+	}
+	/* a {FACILITY}: paged for it (time, events), no call follows; no page response retries, release soon */
+	if (g_nwk->n_facility != B.fac_n) {
+		B.fac_n = g_nwk->n_facility;
+		B.fac_f = G.f;
+		if (G.op == OP_PAGE && g_nwk->state == PT_WAIT_SETUP) G.ring_caller = true;
+	}
+	/* the base's missed call notification: the call that just ended here was not answered anywhere */
+	if (g_nwk->missed_new) {
+		g_nwk->missed_new = false;
+		missed_call(g_nwk->missed, g_nwk->missed_sub);
 	}
 	/* alerting on/off (<<SIGNAL>>): the bell swings while the base rings */
 	if (g_nwk->signal != B.signal) {
@@ -916,16 +1020,18 @@ static void bearer_frame(struct pp_cfg *c)
 	const bool no_link = !g_dlc->n_frames_in && G.f - B.t0 > 250;
 	/* page answered, but the base does not set the call up: it did not take this link for the paged handset */
 	const bool no_setup = G.op == OP_PAGE && g_nwk->state == PT_WAIT_SETUP && G.f - B.t0 > 1000;
-	const bool time_only = B.time_f && G.op == OP_PAGE && g_nwk->state == PT_WAIT_SETUP && G.f - B.time_f > 200;
+	const bool fac_only = B.fac_f && G.op == OP_PAGE && g_nwk->state == PT_WAIT_SETUP && G.f - B.fac_f > 200;
+	/* the base ended our access rights (its ACCESS-RIGHTS-TERMINATE, accepted): nothing more to do on this link */
+	if (g_nwk->terminated && dlc_idle && g_nwk->state != PT_RINGING) B.idle = 301;
 	/* a ringing call holds the bearer until the base ends it; 5 min at most. 3 s idle after a procedure: the base may
 	 * still send its {FACILITY} with the time */
 	const bool ringing = g_nwk->state == PT_RINGING || g_nwk->state == PT_RELEASING;
-	if (!B.rel && (B.idle > 300 || G.f - B.t0 > (ringing ? 30000u : 3000u) || G.hangup || no_link || no_setup || time_only)) {
+	if (!B.rel && (B.idle > 300 || G.f - B.t0 > (ringing ? 30000u : 3000u) || G.hangup || no_link || no_setup || fac_only)) {
 		LOGV(LV_OP, "f%lu bearer: releasing (%s)", (unsigned long)G.f,
 		     G.hangup         ? "hangup"
 		     : B.idle > 300   ? "procedure finished"
 		     : no_link        ? "no DLC frame from the base"
-		     : time_only      ? "time received, no call"
+		     : fac_only       ? "notification received, no call"
 		     : no_setup       ? "no CC-SETUP"
 					: "timeout");
 		B.rel = 2;
@@ -1021,6 +1127,22 @@ static bool console(struct pp_cfg *c)
 {
 	char line[128], *w[6], *save = NULL;
 	int n = 0;
+	/* the display: state out, requests in */
+	ui_sync(c);
+	switch (ui_take_request(line)) {
+	case UI_REQ_PIN:
+		line[sizeof G.pin - 1] = 0;
+		strcpy(G.pin, line);
+		plog("pp: PIN for the registration set on the display");
+		break;
+	case UI_REQ_UNPAIR:
+		plog("pp: unpair (display)");
+		if (G.st == ST_SEARCH || !c->reg.valid) forget(c, false); /* no base to tell */
+		else G.unpair = true;
+		break;
+	default:
+		break;
+	}
 	if (!shell_poll(line, sizeof line)) return true;
 	for (char *t = strtok_r(line, " \t", &save); t && n < 6; t = strtok_r(NULL, " \t", &save)) w[n++] = t;
 	if (!n) return true;
@@ -1047,7 +1169,6 @@ static bool console(struct pp_cfg *c)
 			G.op = w[0][0] == 'r' ? OP_REG : OP_LOCATE;
 			plog("%s: queued (PIN %s, %u extra IE octets)%s", w[0], G.pin, G.extra_len,
 			     G.st == ST_TRACK ? "" : ", starts once locked to the base");
-			if (G.op == OP_REG) ui_status("Anmeldung: warte auf den Anmeldemodus der Basis");
 		}
 	} else if (!strcmp(w[0], "time")) {
 		int y, mo, d, h, mi, s = 0;
@@ -1060,6 +1181,15 @@ static bool console(struct pp_cfg *c)
 			plog("time: %04d-%02d-%02d %02d:%02d:%02d ('time YYYY-MM-DD HH:MM[:SS]' sets it)", tm.tm_year + 1900,
 			     tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
 		}
+	} else if (!strcmp(w[0], "pb")) {
+		/* the display's phonebook: the words again as one line */
+		char cmd[128] = "";
+		for (int i = 0; i < n; i++) strlcat(cmd, w[i], sizeof cmd), strlcat(cmd, i + 1 < n ? " " : "", sizeof cmd);
+		if (!ui_command(cmd)) plog("pb: no display on this board");
+	} else if (!strcmp(w[0], "unpair")) {
+		if (!c->reg.valid) plog("unpair: not registered");
+		else if (G.st == ST_SEARCH) forget(c, false);
+		else G.unpair = true, plog("unpair: queued (ACCESS-RIGHTS-TERMINATE, then the registration is forgotten)");
 	} else if (!strcmp(w[0], "hangup")) G.hangup = true;
 	else if (!strcmp(w[0], "stat")) status(c);
 	else if (!strcmp(w[0], "txadv") && n == 2) G.txadv = atoi(w[1]), plog("txadv %d cycles (%d ns)", G.txadv, G.txadv * 1000 / 240);
@@ -1068,8 +1198,8 @@ static bool console(struct pp_cfg *c)
 	else if (!strcmp(w[0], "v") && n == 2) G.verbose = atoi(w[1]), plog("verbose %d", G.verbose);
 	else if (!strcmp(w[0], "answer") && n == 2) G.answer = !strcmp(w[1], "on"), plog("answer pages: %s", G.answer ? "on" : "off");
 	else
-		plog("pp commands: reg [pin] [ies=<hex>] | locate [a|a0|d] | hangup | time [YYYY-MM-DD HH:MM[:SS]] | stat | stop | "
-		     "answer on|off | "
+		plog("pp commands: reg [pin] [ies=<hex>] | locate [a|a0|d] | unpair | pb [add <number> <name>|del <number>] | hangup | time [YYYY-MM-DD HH:MM[:SS]] | stat | "
+		     "stop | answer on|off | "
 		     "txgain <0-17> | txadv <cycles> | slot <0-11|-1> | v <0-2> (0 calls only, 1 protocol, 2 all)");
 	return true;
 }
@@ -1118,7 +1248,7 @@ int pp_run(struct pp_cfg *c, void *work, size_t work_len)
 	     c->reg.valid ? "yes" : "none");
 	plog(c->reg.valid ? "pp: waiting for calls: RING and the caller show here ('v 1' shows the protocol)"
 	                  : "pp: not registered: open registration at the base, then 'reg [pin]'");
-	ui_status(c->reg.valid ? "Suche die Basis ..." : "Basis in Anmeldemodus bringen (PIN 0000)");
+	G.ui_link = G.ui_pair = -1;
 	if (c->locate_at_start && c->reg.valid) {
 		G.op = OP_LOCATE;
 		G.loc_mode = 1;

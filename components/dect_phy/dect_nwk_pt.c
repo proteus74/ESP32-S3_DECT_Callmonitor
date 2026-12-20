@@ -32,7 +32,7 @@ const char *nwk_pt_state_name(enum nwk_pt_state s)
 {
 	static const char *const names[] = {"idle", "wait KEY-ALLOCATE", "wait AUTHENTICATION-REPLY",
 					    "wait ACCESS-RIGHTS-ACCEPT", "wait LOCATE-ACCEPT", "wait CC-SETUP", "ringing",
-					    "wait CC-RELEASE-COM", "done", "FAILED"};
+					    "wait CC-RELEASE-COM", "wait ACCESS-RIGHTS-TERMINATE-ACCEPT", "done", "FAILED"};
 	return (unsigned)s < sizeof names / sizeof names[0] ? names[s] : "?";
 }
 
@@ -42,6 +42,7 @@ void nwk_pt_init(struct nwk_pt *n, const struct nwk_pt_cfg *cfg)
 	n->cfg = *cfg;
 	n->ft_release = -1;
 	n->signal = -1;
+	n->missed = -1;
 }
 
 /* ---- message building */
@@ -125,6 +126,16 @@ void nwk_pt_locate(struct nwk_pt *n)
 	mb_raw(&m, n->cfg.extra, n->cfg.extra_len);
 	send(n, &m, "LOCATE-REQUEST");
 	n->state = PT_WAIT_LOCATE;
+}
+
+void nwk_pt_terminate(struct nwk_pt *n)
+{
+	struct mb m;
+	mb_start(&m, false, 0, MM_AR_TERMINATE_REQ);
+	mb_ipui(&m, n);
+	if (n->park_len) mb_ie(&m, IE_FIXED_IDENTITY, n->park, n->park_len);
+	send(n, &m, "ACCESS-RIGHTS-TERMINATE-REQUEST");
+	n->state = PT_WAIT_TERMINATE;
 }
 
 void nwk_pt_page_response(struct nwk_pt *n)
@@ -228,6 +239,25 @@ static int release_reason(const uint8_t *msg, unsigned len)
 	return r < 0 ? 0x100 : r;
 }
 
+/* <<CALLING-PARTY-NUMBER>> / <<CALLING-PARTY-NAME>> of a CC-SETUP or CC-INFO, where present: kept, caller_new set
+ * when one changed (a CAT-iq FP may send the name only in a CC-INFO after the CC-SETUP) */
+static void cc_caller(struct nwk_pt *n, const uint8_t *msg, unsigned len)
+{
+	unsigned l;
+	char t[sizeof n->caller_name];
+	const uint8_t *v = nwk_ie(msg, len, IE_CALLING_NUMBER, &l);
+	if (v) {
+		n->caller_withheld = l >= 2 && !(v[0] & 0x80) && ((v[1] >> 5) & 3) == 1;
+		ie_text(t, sizeof n->caller, v, l, true);
+		if (strcmp(t, n->caller)) strcpy(n->caller, t), n->caller_new = true;
+	}
+	v = nwk_ie(msg, len, IE_CALLING_NAME, &l);
+	if (v) {
+		ie_text(t, sizeof t, v, l, false);
+		if (strcmp(t, n->caller_name)) strcpy(n->caller_name, t), n->caller_new = true;
+	}
+}
+
 /* <<SIGNAL>> and <<MULTI-DISPLAY>> of a CC-SETUP or CC-INFO: kept, logged */
 static void cc_signal_display(struct nwk_pt *n, const uint8_t *msg, unsigned len)
 {
@@ -253,7 +283,6 @@ static void rx_cc(struct nwk_pt *n, const uint8_t *msg, unsigned len, uint8_t ti
 	char h[2 * NWK_MSG_MAX + 1];
 	const uint8_t type = msg[1];
 	struct mb m;
-	unsigned l;
 	switch (type) {
 	case CC_SETUP: {
 		if (ti_flag) break; /* a SETUP comes from the call's originator: TI flag 0 */
@@ -261,12 +290,10 @@ static void rx_cc(struct nwk_pt *n, const uint8_t *msg, unsigned len, uint8_t ti
 			logf_(n, "nwk <- CC-SETUP ti %u while %s: ignored", ti, nwk_pt_state_name(n->state));
 			return;
 		}
-		const uint8_t *v = nwk_ie(msg, len, IE_CALLING_NUMBER, &l);
 		n->caller[0] = n->caller_name[0] = 0;
-		n->caller_withheld = v && l >= 2 && !(v[0] & 0x80) && ((v[1] >> 5) & 3) == 1;
-		if (v) ie_text(n->caller, sizeof n->caller, v, l, true);
-		v = nwk_ie(msg, len, IE_CALLING_NAME, &l);
-		if (v) ie_text(n->caller_name, sizeof n->caller_name, v, l, false);
+		n->caller_withheld = false;
+		cc_caller(n, msg, len);
+		n->caller_new = false; /* the application shows the caller of the setup anyway */
 		n->call_setup = true;
 		logf_(n, "nwk <- CC-SETUP ti %u %s", ti, hex(h, sizeof h, msg, len));
 		logf_(n, "nwk: CALL from \"%s\"%s%s%s", n->caller[0] ? n->caller : "(no number)",
@@ -282,6 +309,10 @@ static void rx_cc(struct nwk_pt *n, const uint8_t *msg, unsigned len, uint8_t ti
 	case CC_INFO:
 		/* while it rings a FRITZ!Box sends the ring cadence (SIGNAL alerting on / off) and the caller for the display */
 		logf_(n, "nwk <- CC-INFO %s", hex(h, sizeof h, msg, len));
+		cc_caller(n, msg, len);
+		if (n->caller_new)
+			logf_(n, "nwk: caller now \"%s\"%s%s%s", n->caller[0] ? n->caller : "(no number)",
+			      n->caller_name[0] ? " name \"" : "", n->caller_name, n->caller_name[0] ? "\"" : "");
 		cc_signal_display(n, msg, len);
 		return;
 	case CC_RELEASE:
@@ -465,6 +496,29 @@ static void time_ie(struct nwk_pt *n, const uint8_t *msg, unsigned len)
 	if (ok) n->time_new = true;
 }
 
+/* <<EVENTS-NOTIFICATION>>: per event one octet <Event type>, one octet <Event subtype>, then <Event multiplicity> in
+ * octets of 7 bits up to one with bit 8 set. Seen from a FRITZ!Box: 01 82 81 03 81 81 = missed call, subtype 2 (count
+ * changed), 1; list change, missed calls list, 1. */
+static void events_ie(struct nwk_pt *n, const uint8_t *msg, unsigned len)
+{
+	unsigned l;
+	const uint8_t *v = nwk_ie(msg, len, IE_EVENTS_NOTIFICATION, &l);
+	if (!v) return;
+	static const char *const tn[] = {"message waiting", "missed call", "web content", "list change", "?"};
+	for (unsigned i = 0; i + 2 < l;) {
+		const unsigned type = v[i++] & 0x7fu, sub = v[i++] & 0x7fu;
+		unsigned mult = 0;
+		do mult = mult << 7 | (v[i] & 0x7fu);
+		while (!(v[i++] & 0x80) && i < l);
+		logf_(n, "nwk: event %s (type %u, subtype %u), count %u", tn[type < 4 ? type : 4], type, sub, mult);
+		if (type == EV_MISSED_CALL) {
+			n->missed = (int)mult;
+			n->missed_sub = (int)sub;
+			n->missed_new = true;
+		}
+	}
+}
+
 void nwk_pt_rx(struct nwk_pt *n, const uint8_t *msg, unsigned len)
 {
 	char h[2 * NWK_MSG_MAX + 1];
@@ -481,6 +535,8 @@ void nwk_pt_rx(struct nwk_pt *n, const uint8_t *msg, unsigned len)
 	}
 	if (pd == NWK_PD_CISS && type == CISS_FACILITY) {
 		logf_(n, "nwk <- FACILITY %s", hex(h, sizeof h, msg, len));
+		n->n_facility++;
+		events_ie(n, msg, len);
 		return;
 	}
 	if (pd == NWK_PD_LCE && type == LCE_PAGE_REJECT) {
@@ -539,6 +595,17 @@ void nwk_pt_rx(struct nwk_pt *n, const uint8_t *msg, unsigned len)
 		mb_start(&m, true, ti, MM_AR_TERMINATE_ACCEPT);
 		send(n, &m, "ACCESS-RIGHTS-TERMINATE-ACCEPT");
 		n->registered = n->located = false;
+		n->terminated = true;
+		break;
+	case MM_AR_TERMINATE_ACCEPT:
+		logf_(n, "nwk <- ACCESS-RIGHTS-TERMINATE-ACCEPT %s", hex(h, sizeof h, msg, len));
+		n->registered = n->located = false;
+		n->terminated = true;
+		n->state = PT_DONE;
+		break;
+	case MM_AR_TERMINATE_REJECT:
+		logf_(n, "nwk <- ACCESS-RIGHTS-TERMINATE-REJECT %s (reject reason %02x)", hex(h, sizeof h, msg, len), n->reject);
+		fail(n, "access rights termination rejected");
 		break;
 	default:
 		n->n_unknown++;

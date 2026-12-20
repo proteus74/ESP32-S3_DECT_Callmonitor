@@ -12,6 +12,7 @@
 #include "esp_mac.h"
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/stream_buffer.h"
 #include "freertos/task.h"
 
@@ -43,7 +44,11 @@ static int g_iq = 1;              /* +1 normal (carrier at -2 MHz; measured on t
  * a meter from a FRITZ!Box; 50 gave its beacons 35-45 dB there. 'gain 63' for scans of far bases. */
 static int g_gain = 50;
 static int g_txgain = 12;         /* TX power step: a FRITZ!Box took ~80% of our access requests at 12, ~50% at 8 */
-static void *g_work;
+/* the receiver's work memory for a whole span (dect_rx_work_bytes(CAP_N), checked at start): static, since the heap
+ * has no block this large once the system tasks are up */
+#define WORK_BYTES ((CAP_N / 2 + 1) * 2 + 4 + (CAP_N / 2 / 16 + 2) * 4)
+static uint32_t g_work_mem[(WORK_BYTES + 3) / 4];
+static void *g_work = g_work_mem;
 static struct dect_pkt g_pkt[MAX_PKT];
 
 struct base {
@@ -554,15 +559,20 @@ static esp_err_t nvs_up(void)
 	return e;
 }
 
+/* the DECT task and the display's task both store: one at a time (NVS is brought up and down around each access) */
+static SemaphoreHandle_t s_nvs_lock;
+
 static esp_err_t blob_put(const char *key, const void *v, size_t len)
 {
 	nvs_handle_t h = 0;
+	xSemaphoreTake(s_nvs_lock, portMAX_DELAY);
 	esp_err_t e = nvs_up();
 	if (e == ESP_OK) e = nvs_open("dectpp", NVS_READWRITE, &h);
 	if (e == ESP_OK) e = len ? nvs_set_blob(h, key, v, len) : nvs_erase_key(h, key);
 	if (e == ESP_OK) e = nvs_commit(h);
 	if (h) nvs_close(h);
 	nvs_flash_deinit();
+	xSemaphoreGive(s_nvs_lock);
 	return e;
 }
 
@@ -570,12 +580,21 @@ static bool blob_get(const char *key, void *v, size_t len)
 {
 	nvs_handle_t h = 0;
 	size_t l = len;
+	xSemaphoreTake(s_nvs_lock, portMAX_DELAY);
 	const bool ok = nvs_up() == ESP_OK && nvs_open("dectpp", NVS_READONLY, &h) == ESP_OK &&
 			nvs_get_blob(h, key, v, &l) == ESP_OK && l == len;
 	if (h) nvs_close(h);
 	nvs_flash_deinit();
+	xSemaphoreGive(s_nvs_lock);
 	return ok;
 }
+
+static bool ui_put(const char *key, const void *v, size_t len)
+{
+	return blob_put(key, v, len) == ESP_OK;
+}
+
+static const struct ui_store s_ui_store = {.get = blob_get, .put = ui_put};
 
 static void reg_save(const struct pp_reg *r)
 {
@@ -622,8 +641,6 @@ static void cmd_keys(void)
 	P("\n");
 }
 
-static bool s_reg_auto; /* the 'pp' started at boot without a registration: register automatically */
-
 /* pp [rfpi|auto] [txgain]: handset mode until 'stop' */
 static void cmd_pp(char **w, int n)
 {
@@ -639,7 +656,7 @@ static void cmd_pp(char **w, int n)
 	else if (c.reg.valid) c.rfpi = c.reg.rfpi; /* the base we are registered to */
 	if (n > 1 && !strcmp(w[1], "auto")) c.rfpi = 0;
 	c.locate_at_start = c.reg.valid; /* as a handset does at power-on; the base answers with its time */
-	c.reg_auto = s_reg_auto;
+	c.reg_auto = !c.reg.valid; /* not registered: register once a base opens its window */
 	P("pp: handset mode, base %s; 'stop' ends it, 'reg [pin]' registers (TRANSMITS), '?' lists commands\n",
 	  c.rfpi ? "by RFPI" : "= the strongest one");
 	s_echo = false;
@@ -712,18 +729,17 @@ static void shell(void)
 static void main_task(void *arg)
 {
 	(void)arg;
-	P("\ndect_pp (DECT handset test firmware)\n");
-	g_work = malloc(dect_rx_work_bytes(CAP_N));
-	int rc = g_work ? 0 : -ENOMEM;
+	P("\nESP32-S3 DECT Callmonitor (dect_pp, DECT handset firmware)\n");
+	int rc = dect_rx_work_bytes(CAP_N) <= sizeof g_work_mem ? 0 : -ENOMEM;
 	if (rc == 0) rc = esp_sdr_init();
 	if (rc == 0) rc = esp_sdr_rx_set_lpf(0);
 	if (rc == 0) rc = esp_sdr_rx_set_gain(g_gain);
 	/* the display after the radio's memory: the receiver needs one large block */
-	ui_start();
+	ui_start(&s_ui_store);
 	if (rc != 0) {
 		P("dect_pp: start failed (%d), free heap %u, largest block %u\n", rc, (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
 		  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
-		ui_status("Funk-Start fehlgeschlagen");
+		ui_link(false); /* the display: link symbol red, "No connection" */
 	} else {
 		P("dect_pp: ready. 'scan' lists the bases in range, 'pp' starts the handset, 'help' for commands.\n");
 		/* be the handset right away, so calls show without a command; not registered yet: register as soon as a base
@@ -735,10 +751,8 @@ static void main_task(void *arg)
 		else
 			P("dect_pp: not registered: handset mode starts and registers (PIN 0000) once a base opens registration "
 			  "('stop' leaves it)\n");
-		s_reg_auto = !reg;
 		char cmd[] = "pp";
 		run(cmd);
-		s_reg_auto = false;
 	}
 	shell();
 }
@@ -748,6 +762,7 @@ void app_main(void)
 	sdr_os_init();
 	esp_log_set_vprintf(sdr_console_vprintf);
 	s_log = xStreamBufferCreate(16384, 1);
+	s_nvs_lock = xSemaphoreCreateMutex();
 	xTaskCreatePinnedToCore(log_task, "log", 4096, NULL, 2, NULL, 0);
 	/* core 1, like NoModem: the capture locks interrupts for ~3 ms */
 	xTaskCreatePinnedToCore(main_task, "dect", 16384, NULL, 5, NULL, 1);

@@ -30,6 +30,9 @@
 #define IE_REJECT_REASON       0x60
 #define IE_RELEASE_REASON      0xe2 /* double octet: E2, reason */
 #define IE_MULTI_DISPLAY       0x28 /* DECT characters with control codes (0x0c clear, 0x0a/0x0d new line) */
+#define IE_EVENTS_NOTIFICATION 0x7d /* CAT-iq: events (type, subtype, multiplicity), TS 102 527-3 7.4.1 */
+#define IE_CALL_INFORMATION    0x7e /* CAT-iq: line / call identifiers */
+#define EV_MISSED_CALL         1    /* event type "missed call": multiplicity = the unread ones */
 
 struct nwk_pt_cfg {
 	uint8_t ipui[5];       /* IPUI type N: PUT 0000 + IPEI (EMC 16 bits, PSN 20 bits) */
@@ -47,6 +50,7 @@ enum nwk_pt_state {
 	PT_IDLE, PT_WAIT_KEY_ALLOC, PT_WAIT_AUTH_REPLY, PT_WAIT_AR_ACCEPT, PT_WAIT_LOCATE, PT_WAIT_SETUP,
 	PT_RINGING,   /* incoming call: CC-ALERTING sent, the caller hears the ringback tone */
 	PT_RELEASING, /* we hung up: CC-RELEASE sent, waiting for CC-RELEASE-COM */
+	PT_WAIT_TERMINATE, /* ACCESS-RIGHTS-TERMINATE-REQUEST sent */
 	PT_DONE, PT_FAILED,
 };
 
@@ -71,6 +75,8 @@ struct nwk_pt {
 	char caller[24];               /* <<CALLING-PARTY-NUMBER>> digits, "" if none */
 	bool caller_withheld;          /* its presentation indicator says "restricted" (CLIR) */
 	char caller_name[64];          /* <<CALLING-PARTY-NAME>> in UTF-8, "" if none */
+	bool caller_new;               /* number or name changed after the CC-SETUP (CC-INFO); the application clears it */
+	bool terminated;               /* access rights ended: ACCESS-RIGHTS-TERMINATE from the FT, or its accept of ours */
 	char display[96];              /* last <<MULTI-DISPLAY>> text in UTF-8, its lines joined with " | " */
 	bool display_new;              /* display changed; the application clears it once shown */
 	int signal;                    /* last <<SIGNAL>> value, -1: none yet */
@@ -79,6 +85,11 @@ struct nwk_pt {
 		int tz_q;              /* time zone in quarter hours */
 	} time;
 	bool time_new;                 /* a complete time and date came; the application clears it once used */
+	unsigned n_facility;           /* {FACILITY} messages received (time, events) */
+	int missed;                    /* <<EVENTS-NOTIFICATION>> missed calls (voice): the base's count of unconsulted
+	                                  ones, -1: none came */
+	int missed_sub;                /* its subtype: 1 a new missed call just arrived, 2 only the count changed */
+	bool missed_new;               /* a missed call notification came; the application clears it */
 	uint8_t cc_ti;                 /* the call's transaction identifier (the FT's) */
 	int ft_release;                /* the FT ended the call with CC-RELEASE: its <<RELEASE-REASON>>, 0x100 without one;
 	                                  -1: it did not */
@@ -90,6 +101,8 @@ void nwk_pt_init(struct nwk_pt *n, const struct nwk_pt_cfg *cfg);
 void nwk_pt_access_rights(struct nwk_pt *n);
 /* Start location registration: {LOCATE-REQUEST} (needs the PARK from a registration). */
 void nwk_pt_locate(struct nwk_pt *n);
+/* End our access rights at the FT: {ACCESS-RIGHTS-TERMINATE-REQUEST} (needs the PARK); terminated on its accept. */
+void nwk_pt_terminate(struct nwk_pt *n);
 /* Answer a page (incoming call): {LCE-PAGE-RESPONSE} (needs the PARK from a registration). The {CC-SETUP} that
  * follows is logged with the caller's number and name and answered with {CC-ALERTING}: the call rings (PT_RINGING)
  * until the FT releases it ({CC-RELEASE}: the caller hung up, or another phone answered) or nwk_pt_hangup(). */

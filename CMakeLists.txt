@@ -1,4 +1,4 @@
-# DECT handset (PP) test firmware for the ESP32-S3: the Wi-Fi radio driven as an SDR (esp_sdr), CLI over USB.
+# ESP32-S3 DECT Callmonitor: a DECT handset (PP) on the ESP32-S3, the Wi-Fi radio driven as an SDR (esp_sdr).
 cmake_minimum_required(VERSION 3.22)
 set(ENV{IDF_COMPONENT_MANAGER} 0)
 # a board variant passes its own list (tools/build.ps1)
@@ -7,4 +7,4 @@ if(NOT SDKCONFIG_DEFAULTS)
 endif()
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 idf_build_set_property(MINIMAL_BUILD ON)
-project(ESP32_S3_DECT)
+project(ESP32-S3_DECT_Callmonitor)
