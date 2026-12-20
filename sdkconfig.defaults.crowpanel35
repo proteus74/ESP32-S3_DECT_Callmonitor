@@ -1,0 +1,7 @@
+# Elecrow CrowPanel 3.5" (ESP32-S3-WROOM-1-N16R8, ILI9488 on a 16-bit i80 bus): on top of sdkconfig.defaults.
+# Build: tools/build.ps1 -Board crowpanel35 -Port COM9
+CONFIG_DECT_PANEL_CROWPANEL_35=y
+# the board's USB port is a CH340 on UART0, not the S3's own USB
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+CONFIG_ESP_CONSOLE_UART_BAUDRATE=115200
+# CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG is not set

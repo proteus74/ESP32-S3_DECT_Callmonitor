@@ -1,0 +1,11 @@
+menu "DECT handset"
+
+    config DECT_PANEL_CROWPANEL_35
+        bool "Elecrow CrowPanel 3.5 inch display (ILI9488 480x320): clock and caller display"
+        default n
+        help
+            The board with the display: a clock, and the caller while a call rings. Its console is UART0
+            (the CH340 on the board's USB port), set CONFIG_ESP_CONSOLE_UART_DEFAULT with it
+            (sdkconfig.defaults.crowpanel35 does).
+
+endmenu
