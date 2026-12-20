@@ -211,6 +211,23 @@ static int text_w(const struct ui_font *f, const char *s, int cell)
 	return w;
 }
 
+/* the columns without ink at the left (right: the right) edge of a character's cell, to centre by what is seen */
+static int blank_cols(const struct ui_font *f, int c, int cell, bool right)
+{
+	const int g = glyph(f, c);
+	if (g < 0) return 0;
+	const int w = f->w[g], rb = (w + 1) / 2, pad = char_w(f, c, cell) - w;
+	const uint8_t *px = f->px + f->off[g];
+	for (int n = 0; n < w; n++) {
+		const int gx = right ? w - 1 - n : n;
+		for (int r = 0; r < f->h; r++) {
+			const uint8_t b = px[r * rb + gx / 2];
+			if ((gx & 1 ? b & 15 : b >> 4) >= 4) return n + (right ? pad - pad / 2 : pad / 2);
+		}
+	}
+	return 0;
+}
+
 static int draw_text(const struct ui_font *f, int x, int y, const char *s, uint16_t fg, uint16_t bg, int cell)
 {
 	uint16_t lut[16];
@@ -573,7 +590,7 @@ static void go(enum scr s)
 /* --- clock */
 #define DIGIT_CELL 97 /* the widest digit of font_big */
 #define CLOCK_Y    56
-#define DATE_Y     194
+#define DATE_Y     206
 #define ERR_Y      268
 
 static void draw_link(bool ok)
@@ -595,7 +612,10 @@ static void draw_clock(bool ok, const struct tm *tm)
 	if (ok) fmt_time(t, sizeof t, &ampm, tm);
 	else strcpy(t, "--:--");
 	const int wt = text_w(&font_big, t, DIGIT_CELL), wa = ampm[0] ? 12 + text_w(&font_med, ampm, 0) : 0;
-	const int x = (LCD_W - wt - wa) / 2;
+	/* centred by the ink, not the cells: a '1' fills little of its cell, and the clock would sit off the date's axis */
+	const int bl = blank_cols(&font_big, t[0], DIGIT_CELL, false);
+	const int br = wa ? 0 : blank_cols(&font_big, t[strlen(t) - 1], DIGIT_CELL, true);
+	const int x = (LCD_W - wt - wa + br - bl) / 2;
 	lcd_fill(0, CLOCK_Y, LCD_W, font_big.h, BG);
 	draw_text(&font_big, x, CLOCK_Y, t, ok ? FG : GREY, BG, DIGIT_CELL);
 	if (wa) draw_text(&font_med, x + wt + 12, CLOCK_Y + font_big.h - font_med.h - 14, ampm, GREY, BG, 0);
